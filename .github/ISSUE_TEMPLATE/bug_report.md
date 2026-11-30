@@ -1,21 +1,21 @@
 ---
-name: Bug report
-about: Report a reproducible problem
-title: "[Bug] "
+name: Сообщить об ошибке
+about: Опишите ошибку, которую можно воспроизвести
+title: "[Ошибка] "
 labels: bug
 assignees: ""
 ---
 
-## Environment
-- OS and version:
-- Python version:
-- Project version / commit:
+## Среда
+- Операционная система и версия:
+- Версия Python:
+- Версия проекта или номер коммита:
 
-## What happened?
+## Что произошло?
 
-## What did you expect?
+## Какое поведение ожидалось?
 
-## Relevant logs
-Remove tokens, public IPs, domains, chat IDs, and other private data before posting.
+## Относящиеся к проблеме строки журнала
+Перед отправкой удалите токены, публичные IP-адреса, домены, ID чатов и другие личные данные.
 
-## Steps to reproduce
+## Шаги для воспроизведения

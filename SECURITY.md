@@ -1,11 +1,11 @@
-# Security Policy
+# Правила безопасности
 
-## Reporting a vulnerability
+## Сообщение об уязвимости
 
-Do not publish credentials or exploitable details in a public issue. Contact the repository maintainer privately using the contact method listed in the GitHub profile.
+Не публикуйте учётные данные или сведения, позволяющие использовать уязвимость, в открытом обращении. Свяжитесь с сопровождающим репозитория лично способом, указанным в его профиле GitHub.
 
-## Sensitive data
+## Защита конфиденциальных данных
 
-The `.env` file contains Telegram and Home Assistant credentials. Keep it private, use restrictive file permissions, and rotate credentials immediately if they are exposed.
+Файл `.env` содержит учётные данные Telegram и Home Assistant. Храните его в тайне, ограничьте права доступа и немедленно замените секреты, если они стали известны посторонним.
 
-Do not include secrets, private IP plans, personal chat IDs, or unredacted logs in bug reports.
+Не включайте токены, схему частных IP-адресов, личные ID чатов и неотредактированные журналы в сообщения об ошибках.
