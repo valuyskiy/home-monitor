@@ -1,328 +1,369 @@
 #!/usr/bin/env python3
-"""Monitor a public IP address and a Home Assistant API endpoint.
-
-Uses only the Python standard library. Configuration is read from .env.
-"""
+"""Home Monitor 0.2.0: isolated, standard-library-only monitor."""
 from __future__ import annotations
 
-import concurrent.futures
 import json
 import logging
 import os
 import re
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime
 from html import escape
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-BASE_DIR = Path(__file__).resolve().parent
-ENV_FILE = BASE_DIR / ".env"
-STATE_FILE = BASE_DIR / "state.json"
-LOG_FILE = BASE_DIR / "monitor.log"
+VERSION = "0.2.0"
+DEFAULT_STATE = Path(__file__).resolve().with_name("state.json")
+COUNTERS = ("home_fail", "home_ok", "ha_fail", "ha_ok")
 
 
-def load_env() -> None:
-    """Load KEY=VALUE settings without overriding existing process variables."""
-    if not ENV_FILE.is_file():
-        raise RuntimeError(f"Configuration file not found: {ENV_FILE}")
-    for raw in ENV_FILE.read_text(encoding="utf-8").splitlines():
+@dataclass(frozen=True)
+class Config:
+    home_ip: str
+    ha_url: str
+    telegram_token: str
+    telegram_chat_id: str
+    ha_token: str
+    check_interval: int = 30
+    ping_timeout: int = 2
+    ha_timeout: int = 10
+    telegram_timeout: int = 10
+    daily_report_enabled: bool = True
+    daily_report_time: str = "10:00"
+    timezone: str = "Europe/Moscow"
+    state_file: Path = DEFAULT_STATE
+    log_file: Path | None = None
+    log_max_bytes: int = 5 * 1024 * 1024
+    log_backup_count: int = 5
+
+
+def parse_env(path: Path) -> dict[str, str]:
+    """Read simple KEY=VALUE configuration; process environment wins later."""
+    values: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        key = key.strip()
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
-        os.environ.setdefault(key, value)
+        values[key.strip()] = value
+    return values
 
 
-def required(name: str) -> str:
-    value = os.getenv(name, "").strip()
-    if not value:
-        raise RuntimeError(f"Missing required .env setting: {name}")
-    return value
+def load_config(env_path: Path | None = None, environ: dict[str, str] | None = None) -> Config:
+    env_path = env_path or Path(__file__).resolve().with_name(".env")
+    values = parse_env(env_path) if env_path.exists() else {}
+    values.update(os.environ if environ is None else environ)
 
+    def required(key: str) -> str:
+        value = values.get(key, "").strip()
+        if not value or value.startswith("REPLACE_WITH_"):
+            raise ValueError(f"Missing or placeholder configuration: {key}")
+        return value
 
-def positive_int(name: str) -> int:
-    raw = required(name)
+    def integer(key: str, default: int) -> int:
+        raw = values.get(key, str(default)).strip()
+        try:
+            result = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"{key} must be an integer") from exc
+        if result < 1:
+            raise ValueError(f"{key} must be greater than zero")
+        return result
+
+    def package_path(key: str, default: Path) -> Path:
+        path = Path(values.get(key, str(default)))
+        if not path.is_absolute():
+            path = Path(__file__).resolve().parent / path
+        return path
+
+    home_ip = required("HOME_IP")
+    if not re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", home_ip) or any(int(n) > 255 for n in home_ip.split(".")):
+        raise ValueError("HOME_IP must be a valid IPv4 address")
+    ha_url = required("HA_URL")
+    if not ha_url.startswith(("http://", "https://")):
+        raise ValueError("HA_URL must use http:// or https://")
+    report_time = values.get("DAILY_REPORT_TIME", "10:00")
     try:
-        value = int(raw)
+        datetime.strptime(report_time, "%H:%M")
     except ValueError as exc:
-        raise RuntimeError(f"{name} must be an integer") from exc
-    if value < 1:
-        raise RuntimeError(f"{name} must be greater than zero")
-    return value
+        raise ValueError("DAILY_REPORT_TIME must use HH:MM") from exc
+    enabled = values.get("DAILY_REPORT_ENABLED", "true").lower()
+    if enabled not in {"true", "false", "1", "0", "yes", "no"}:
+        raise ValueError("DAILY_REPORT_ENABLED must be true or false")
+    timezone = values.get("TIMEZONE", "Europe/Moscow")
+    ZoneInfo(timezone)
+    return Config(home_ip, ha_url, required("TELEGRAM_TOKEN"), required("TELEGRAM_CHAT_ID"),
+                  required("HA_TOKEN"), integer("CHECK_INTERVAL", 30), integer("PING_TIMEOUT", 2),
+                  integer("HA_TIMEOUT", 10), integer("TELEGRAM_TIMEOUT", 10),
+                  enabled in {"true", "1", "yes"}, report_time, timezone,
+                  package_path("STATE_FILE", DEFAULT_STATE),
+                  package_path("LOG_FILE", Path(__file__).resolve().with_name("monitor.log")),
+                  integer("LOG_MAX_BYTES", 5 * 1024 * 1024), integer("LOG_BACKUP_COUNT", 5))
 
 
-load_env()
-
-HOME_IP = required("HOME_IP")
-HA_URL = required("HA_URL")
-TG_TOKEN = required("TELEGRAM_TOKEN")
-TG_CHAT_ID = required("TELEGRAM_CHAT_ID")
-HA_TOKEN = required("HA_TOKEN")
-
-INTERVAL = positive_int("CHECK_INTERVAL")
-PING_TIMEOUT = positive_int("PING_TIMEOUT")
-HA_TIMEOUT = positive_int("HA_TIMEOUT")
-TELEGRAM_TIMEOUT = positive_int("TELEGRAM_TIMEOUT")
-FAIL_THRESHOLD = positive_int("FAIL_THRESHOLD")
-RECOVERY_THRESHOLD = positive_int("RECOVERY_THRESHOLD")
-
-def parse_bool(name: str) -> bool:
-    raw = required(name).lower()
-    if raw not in {"true", "false", "1", "0", "yes", "no"}:
-        raise RuntimeError(f"{name} must be true or false")
-    return raw in {"true", "1", "yes"}
+def configure_logging(cfg: Config) -> None:
+    """Write diagnostic records to stdout and size-rotated UTF-8 log files."""
+    log_path = cfg.log_file or Path(__file__).resolve().with_name("monitor.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    for handler in root.handlers[:]:
+        root.removeHandler(handler)
+        handler.close()
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(formatter)
+    rotating = RotatingFileHandler(log_path, maxBytes=cfg.log_max_bytes,
+                                   backupCount=cfg.log_backup_count, encoding="utf-8")
+    rotating.setFormatter(formatter)
+    root.addHandler(console)
+    root.addHandler(rotating)
 
 
-DAILY_REPORT_ENABLED = parse_bool("DAILY_REPORT_ENABLED")
-DAILY_REPORT_TIME = required("DAILY_REPORT_TIME")
-try:
-    datetime.strptime(DAILY_REPORT_TIME, "%H:%M")
-except ValueError as exc:
-    raise RuntimeError("DAILY_REPORT_TIME must use HH:MM format") from exc
-
-TIMEZONE_NAME = required("TIMEZONE")
-try:
-    TZ = ZoneInfo(TIMEZONE_NAME)
-except Exception as exc:
-    raise RuntimeError(f"Invalid time zone: {TIMEZONE_NAME}") from exc
-
-if not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}", HOME_IP):
-    raise RuntimeError("HOME_IP must be an IPv4 address")
-if not HA_URL.startswith(("https://", "http://")):
-    raise RuntimeError("HA_URL must start with http:// or https://")
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
-)
+def timestamp(timezone: str = "Europe/Moscow", now: datetime | None = None) -> str:
+    return (now or datetime.now(ZoneInfo(timezone))).strftime("%d.%m.%Y %H:%M:%S %Z")
 
 
-def timestamp() -> str:
-    return datetime.now(TZ).strftime("%d.%m.%Y %H:%M:%S %Z")
+def initial_state() -> dict:
+    return {"schema_version": 2, "initialized": False, "home": None, "ha": None,
+            "counters": {name: 0 for name in COUNTERS},
+            "pending_notifications": [], "daily_report_date": None}
 
 
-def check_ping() -> bool:
-    """Return True when HOME_IP answers one ICMP echo request."""
+def normalize_state(value: object) -> dict:
+    """Validate/migrate old state without trusting JSON types or values."""
+    if not isinstance(value, dict):
+        raise ValueError("state root must be an object")
+    state = initial_state()
+    # v0.1 keys were ping, ha, daily_report_date; preserve recognized values.
+    for key in ("home", "ha"):
+        candidate = value.get(key)
+        if key == "home":
+            if candidate is None:
+                candidate = value.get("home_channel")
+            if candidate is None and "ping" in value:
+                ping, old_ha = value.get("ping"), value.get("ha")
+                # v0.1 had independent probes; two failures do not prove the
+                # channel outage, so preserve the unknown status in that case.
+                candidate = (None if ping is False and old_ha is False
+                             else bool(ping) or bool(old_ha))
+        if isinstance(candidate, bool) or candidate is None:
+            state[key] = candidate
+    date = value.get("daily_report_date")
+    if date is None or (isinstance(date, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", date)):
+        state["daily_report_date"] = date
+    counters = value.get("counters", {})
+    if isinstance(counters, dict):
+        for name in COUNTERS:
+            n = counters.get(name, 0)
+            if isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= 10**9:
+                state["counters"][name] = n
+    pending = value.get("pending_notifications", [])
+    if isinstance(pending, list):
+        state["pending_notifications"] = [s[:4000] for s in pending if isinstance(s, str)][:100]
+    state["initialized"] = bool(value.get("initialized", state["home"] is not None or state["ha"] is not None))
+    return state
+
+
+def load_state(path: Path) -> dict:
+    if not path.exists():
+        return initial_state()
     try:
-        result = subprocess.run(
-            ["ping", "-n", "-c", "1", "-W", str(PING_TIMEOUT), HOME_IP],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=PING_TIMEOUT + 2,
-            check=False,
-        )
-        return result.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+        return normalize_state(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        # Preserve corrupt input for inspection and start safely with unknown state.
+        backup = path.with_name(path.name + ".corrupt")
+        if not backup.exists():
+            path.replace(backup)
+        return initial_state()
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(normalize_state(state), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+
+
+def check_ping(cfg: Config) -> bool:
+    try:
+        result = subprocess.run(["ping", "-n", "-c", "3", "-W", str(cfg.ping_timeout), cfg.home_ip],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=cfg.ping_timeout * 3 + 2, check=False)
+        ok = result.returncode == 0
+        logging.info("ICMP check target=%s result=%s returncode=%s", cfg.home_ip, "OK" if ok else "FAIL", result.returncode)
+        return ok
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logging.exception("ICMP check error target=%s: %s", cfg.home_ip, exc)
         return False
 
 
-def check_home_assistant() -> tuple[bool, str | None]:
-    """Check HA's authenticated /api/config endpoint and read its version."""
-    request = urllib.request.Request(
-        HA_URL,
-        headers={
-            "Authorization": f"Bearer {HA_TOKEN}",
-            "Accept": "application/json",
-        },
-    )
+def check_ha(cfg: Config) -> tuple[bool, str | None]:
+    req = urllib.request.Request(cfg.ha_url, headers={"Authorization": f"Bearer {cfg.ha_token}", "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=HA_TIMEOUT) as response:
-            if response.status != 200:
-                return False, None
+        with urllib.request.urlopen(req, timeout=cfg.ha_timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
-            version = data.get("version")
-            if not isinstance(version, str) or not version:
-                return False, None
-            return True, version
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            version = data.get("version") if isinstance(data, dict) else None
+            ok = response.status == 200 and isinstance(version, str) and bool(version)
+            logging.info("Home Assistant check status=%s result=%s", response.status, "OK" if ok else "FAIL")
+            return ok, version if isinstance(version, str) else None
+    except urllib.error.HTTPError as exc:
+        logging.warning("Home Assistant returned HTTP status=%s reason=%s", exc.code, exc.reason)
+        return False, None
+    except urllib.error.URLError as exc:
+        # Timeouts, DNS failures, refused connections and routing errors are
+        # expected outcomes for a reachability monitor; avoid a traceback for
+        # each poll while retaining the underlying reason in the log.
+        logging.warning("Home Assistant unavailable: %s", exc.reason)
+        return False, None
+    except (TimeoutError, OSError) as exc:
+        logging.warning("Home Assistant connection failed: %s", exc)
+        return False, None
+    except (UnicodeError, ValueError) as exc:
+        logging.error("Home Assistant returned invalid response: %s", exc)
+        return False, None
+    except Exception:
+        logging.exception("Unexpected Home Assistant check error")
         return False, None
 
 
-def send_telegram(message: str) -> bool:
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    payload = json.dumps(
-        {"chat_id": TG_CHAT_ID, "text": message, "parse_mode": "HTML"}
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+def send_telegram(cfg: Config, message: str) -> bool:
+    url = f"https://api.telegram.org/bot{cfg.telegram_token}/sendMessage"
+    payload = json.dumps({"chat_id": cfg.telegram_chat_id, "text": message, "parse_mode": "HTML"}).encode()
+    request = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=TELEGRAM_TIMEOUT) as response:
+        logging.info("Telegram send started chat_id=%s chars=%d", cfg.telegram_chat_id, len(message))
+        with urllib.request.urlopen(request, timeout=cfg.telegram_timeout) as response:
             result = json.loads(response.read().decode("utf-8"))
-            return response.status == 200 and result.get("ok") is True
+            ok = response.status == 200 and isinstance(result, dict) and result.get("ok") is True
+            if ok:
+                logging.info("Telegram send accepted status=%s", response.status)
+            else:
+                description = result.get("description", "no description") if isinstance(result, dict) else "invalid response"
+                logging.error("Telegram rejected message status=%s description=%s", response.status, description)
+            return ok
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:1000]
+        except OSError:
+            body = "<response body unavailable>"
+        logging.error("Telegram HTTP error status=%s body=%s", exc.code, body)
+        return False
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        logging.error("Telegram delivery failed: %s", exc)
+        logging.exception("Telegram delivery failed: %s", exc)
         return False
 
 
-def load_state() -> dict:
-    if STATE_FILE.exists():
-        try:
-            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(state, dict):
-                state.setdefault("ping", None)
-                state.setdefault("ha", None)
-                state.setdefault("daily_report_date", None)
-                return state
-        except (OSError, json.JSONDecodeError):
-            logging.exception("Cannot read state file; starting with unknown state")
-    return {"ping": None, "ha": None, "daily_report_date": None}
+def _enqueue(state: dict, message: str) -> None:
+    if message not in state["pending_notifications"]:
+        state["pending_notifications"].append(message)
 
 
-def save_state(state: dict) -> None:
-    temporary = STATE_FILE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    temporary.replace(STATE_FILE)
-
-
-def maybe_send_daily_report(
-    state: dict, ping_ok: bool, ha_ok: bool, ha_version: str | None
-) -> None:
-    if not DAILY_REPORT_ENABLED:
-        return
-    now = datetime.now(TZ)
-    today = now.date().isoformat()
-    if now.strftime("%H:%M") < DAILY_REPORT_TIME:
-        return
-    if state.get("daily_report_date") == today:
-        return
-
-    lines = [
-        "📊 <b>Ежедневный отчёт мониторинга</b>",
-        "🟢 Мониторинг активен",
-        f"🌐 Контрольный IP ({escape(HOME_IP)}): "
-        f"{'доступен' if ping_ok else 'недоступен'}",
-        f"🏠 Home Assistant: {'работает' if ha_ok else 'недоступен'}",
-    ]
-    if ha_version:
-        lines.append(f"Версия HA: {escape(ha_version)}")
-    lines.append(f"🕒 Последняя проверка: {timestamp()}")
-
-    if send_telegram("\n".join(lines)):
-        state["daily_report_date"] = today
-        save_state(state)
-        logging.info("Daily report delivered for %s", today)
-    else:
-        logging.error("Daily report pending; will retry next cycle")
-
-
-def main() -> None:
-    state = load_state()
-    counters = {
-        "ping_fail": 0,
-        "ping_ok": 0,
-        "ha_fail": 0,
-        "ha_ok": 0,
-    }
-
-    logging.info("Home Monitor started")
-    logging.info("Monitoring IP: %s", HOME_IP)
-    logging.info("Monitoring Home Assistant: %s", HA_URL)
-
-    first_check = state["ping"] is None or state["ha"] is None
-
-    while True:
-        cycle_start = time.monotonic()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            ping_future = executor.submit(check_ping)
-            ha_future = executor.submit(check_home_assistant)
-            ping_ok = ping_future.result()
-            ha_ok, ha_version = ha_future.result()
-
-        logging.info(
-            "Check: Ping=%s, HA=%s%s",
-            "OK" if ping_ok else "FAIL",
-            "OK" if ha_ok else "FAIL",
-            f" (version {ha_version})" if ha_ok else "",
-        )
-
-        checks = {"ping": ping_ok, "ha": ha_ok}
-        for name, result in checks.items():
-            if result:
-                counters[f"{name}_fail"] = 0
-                counters[f"{name}_ok"] += 1
-            else:
-                counters[f"{name}_ok"] = 0
-                counters[f"{name}_fail"] += 1
-
-        messages: list[str] = []
-        updates: dict[str, bool] = {}
-
-        if first_check:
-            messages.extend(
-                [
-                    "🟢 <b>Мониторинг запущен</b>",
-                    f"🌐 Контрольный IP: {'доступен' if ping_ok else 'недоступен'}",
-                    f"🏠 Home Assistant: {'работает' if ha_ok else 'недоступен'}",
-                ]
-            )
-            if ha_version:
-                messages.append(f"Версия HA: {escape(ha_version)}")
-            updates = {"ping": ping_ok, "ha": ha_ok}
+def process_results(state: dict, ping_ok: bool, ha_ok: bool, ha_version: str | None = None,
+                    timezone: str = "Europe/Moscow", now: datetime | None = None) -> list[str]:
+    """Apply confirmation thresholds and return newly confirmed messages."""
+    messages: list[str] = []
+    c = state["counters"]
+    # Home access failure only when both independent probes fail; either recovers it.
+    home_bad = not ping_ok and not ha_ok
+    pairs = (("home", home_bad, "Домашний интернет-канал", 4, 2),
+             ("ha", not ha_ok and ping_ok, "Home Assistant", 3, 2))
+    if state["home"] is None and state["ha"] is None and not state["initialized"]:
+        state["home"], state["ha"] = not home_bad, ha_ok
+        state["initialized"] = True
+        messages.append(f"🟢 <b>Мониторинг запущен</b>\nДомашний канал: {'доступен' if not home_bad else 'недоступен'}\nHome Assistant: {'работает' if ha_ok else 'недоступен'}")
+        return messages
+    for name, failing, label, fail_limit, recovery_limit in pairs:
+        current = state[name]
+        result = not failing
+        fail_key, ok_key = f"{name}_fail", f"{name}_ok"
+        if result:
+            c[fail_key] = 0
+            c[ok_key] += 1
         else:
-            for name, result in checks.items():
-                previous = state.get(name)
-                if previous is None:
-                    updates[name] = result
-                    continue
-                if result == previous:
-                    continue
+            c[ok_key] = 0
+            c[fail_key] += 1
+        if current is None:
+            # Establish a baseline after a migration with unknown status.
+            # Keep the appropriate counter so a confirmed outage can still
+            # be declared once its threshold is reached.
+            if result or c[fail_key] < fail_limit:
+                state[name] = result
+                continue
+        threshold = recovery_limit if result else fail_limit
+        if current != result and c[ok_key if result else fail_key] >= threshold:
+            state[name] = result
+            event_time = timestamp(timezone, now)
+            messages.append(f"{'🟢 <b>Восстановлено' if result else '🔴 <b>Недоступен'}: {label}</b>\n🕒 Время события: {event_time}")
+            logging.log(logging.INFO if result else logging.ERROR,
+                        "Event confirmed component=%s status=%s at=%s", name,
+                        "recovered" if result else "unavailable", event_time)
+    if ha_ok and ha_version:
+        # Version is intentionally escaped wherever it is included in HTML messages.
+        pass
+    return messages
 
-                confirmed = (
-                    counters[f"{name}_ok"] >= RECOVERY_THRESHOLD
-                    if result
-                    else counters[f"{name}_fail"] >= FAIL_THRESHOLD
-                )
-                if not confirmed:
-                    continue
 
-                service_name = (
-                    "Контрольный IP / домашний шлюз"
-                    if name == "ping"
-                    else "Home Assistant"
-                )
-                messages.append(
-                    f"{'🟢 <b>Восстановлено' if result else '🔴 <b>Недоступен'}: "
-                    f"{service_name}</b>"
-                )
-                updates[name] = result
+def tick(cfg: Config, state: dict, ping_ok: bool, ha_ok: bool, ha_version: str | None,
+         sender=send_telegram, now: datetime | None = None) -> dict:
+    """Apply one cycle, persist counters and FIFO notification queue."""
+    messages = process_results(state, ping_ok, ha_ok, ha_version, cfg.timezone, now)
+    for message in messages:
+        _enqueue(state, message)
+    # Send only oldest item; keep it until an affirmative Telegram response.
+    now = now or datetime.now(ZoneInfo(cfg.timezone))
+    if cfg.daily_report_enabled and now.strftime("%H:%M") >= cfg.daily_report_time and state["daily_report_date"] != now.date().isoformat():
+        report = ("📊 <b>Ежедневный отчёт мониторинга</b>\n"
+                  f"Домашний канал: {'доступен' if state['home'] else 'недоступен'}\n"
+                  f"Home Assistant: {'работает' if ha_ok else 'недоступен'}\n"
+                  + (f"Версия HA: {escape(ha_version)}\n" if ha_version else ""))
+        _enqueue(state, report)
+    # Persist the state transition and full queue before attempting delivery.
+    save_state(cfg.state_file, state)
+    if state["pending_notifications"]:
+        oldest = state["pending_notifications"][0]
+        logging.info("Notification queue pending count=%d", len(state["pending_notifications"]))
+        if sender(cfg, oldest):
+            state["pending_notifications"].pop(0)
+            logging.info("Notification delivered; queue remaining=%d", len(state["pending_notifications"]))
+            if oldest.startswith("📊 <b>Ежедневный отчёт мониторинга</b>"):
+                state["daily_report_date"] = now.date().isoformat()
+        else:
+            logging.warning("Notification delivery failed; retained at queue head")
+    save_state(cfg.state_file, state)
+    return state
 
-        if messages:
-            message = "\n".join(messages) + f"\n\n🕒 {timestamp()}"
-            if send_telegram(message):
-                state.update(updates)
-                save_state(state)
-                first_check = False
-                logging.info("State notification delivered")
-            else:
-                logging.error("Notification pending; will retry next cycle")
 
-        maybe_send_daily_report(state, ping_ok, ha_ok, ha_version)
-
-        elapsed = time.monotonic() - cycle_start
-        time.sleep(max(0, INTERVAL - elapsed))
+def run(cfg: Config) -> None:
+    configure_logging(cfg)
+    logging.info("Home Monitor v%s started", VERSION)
+    logging.info("Monitoring IP=%s HA=%s interval=%ss", cfg.home_ip, cfg.ha_url, cfg.check_interval)
+    logging.info("Logs written to console and %s (max=%s bytes, backups=%s)",
+                 cfg.log_file, cfg.log_max_bytes, cfg.log_backup_count)
+    state = load_state(cfg.state_file)
+    while True:
+        started = time.monotonic()
+        ping_ok = check_ping(cfg)
+        ha_ok, version = check_ha(cfg)
+        logging.info("Cycle result ping=%s ha=%s version=%s", ping_ok, ha_ok, version or "n/a")
+        tick(cfg, state, ping_ok, ha_ok, version)
+        time.sleep(max(0, cfg.check_interval - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":
     try:
-        main()
+        run(load_config())
     except KeyboardInterrupt:
-        logging.info("Home Monitor stopped")
+        logging.info("Home Monitor stopped by operator")
     except Exception:
-        logging.exception("Fatal monitor error")
+        logging.exception("Fatal Home Monitor error")
         raise
